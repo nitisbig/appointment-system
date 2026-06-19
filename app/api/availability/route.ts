@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { supabase } from "@/lib/supabase";
 import { generateSlots, type Interval } from "@/lib/slots";
+import type { ServiceRow } from "@/lib/db";
 
 // GET /api/availability?date=YYYY-MM-DD&serviceId=...&dentistId=...
 export async function GET(req: NextRequest) {
@@ -20,7 +21,12 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Invalid date format" }, { status: 400 });
   }
 
-  const service = await prisma.service.findUnique({ where: { id: serviceId } });
+  const { data: service } = await supabase
+    .from("services")
+    .select("duration_minutes")
+    .eq("id", serviceId)
+    .maybeSingle<Pick<ServiceRow, "duration_minutes">>();
+
   if (!service) {
     return NextResponse.json({ error: "Service not found" }, { status: 404 });
   }
@@ -30,25 +36,32 @@ export async function GET(req: NextRequest) {
   const dayStart = new Date(year, month - 1, day, 0, 0, 0, 0);
   const dayEnd = new Date(year, month - 1, day + 1, 0, 0, 0, 0);
 
-  const booked = await prisma.appointment.findMany({
-    where: {
-      dentistId,
-      status: "BOOKED",
-      startTime: { gte: dayStart, lt: dayEnd },
-    },
-    select: { startTime: true, endTime: true },
-  });
+  const { data: booked, error } = await supabase
+    .from("appointments")
+    .select("start_time, end_time")
+    .eq("dentist_id", dentistId)
+    .eq("status", "BOOKED")
+    .gte("start_time", dayStart.toISOString())
+    .lt("start_time", dayEnd.toISOString());
 
-  const busy: Interval[] = booked.map((b) => ({
-    start: b.startTime,
-    end: b.endTime,
+  if (error) {
+    console.error("Failed to load availability", error);
+    return NextResponse.json(
+      { error: "Failed to load availability" },
+      { status: 500 },
+    );
+  }
+
+  const busy: Interval[] = (booked ?? []).map((b) => ({
+    start: new Date(b.start_time),
+    end: new Date(b.end_time),
   }));
 
-  const slots = generateSlots(date, service.durationMinutes, busy);
+  const slots = generateSlots(date, service.duration_minutes, busy);
 
   return NextResponse.json({
     date,
-    durationMinutes: service.durationMinutes,
+    durationMinutes: service.duration_minutes,
     slots,
   });
 }

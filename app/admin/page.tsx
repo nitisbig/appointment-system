@@ -1,11 +1,11 @@
-import { prisma } from "@/lib/prisma";
+import { getDentists } from "@/lib/db";
 import SiteHeader from "@/components/SiteHeader";
 import AdminDashboard from "@/components/admin/AdminDashboard";
 
 export const dynamic = "force-dynamic";
 
 export default async function AdminPage() {
-  const dentists = await prisma.dentist.findMany({ orderBy: { name: "asc" } });
+  const dentists = await getDentists();
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-50/60">

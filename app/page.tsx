@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { prisma } from "@/lib/prisma";
+import { getServices, getDentists } from "@/lib/db";
 import SiteHeader from "@/components/SiteHeader";
 import SiteFooter from "@/components/SiteFooter";
 import { formatPrice, formatDuration } from "@/lib/format";
@@ -8,8 +8,8 @@ export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
   const [services, dentists] = await Promise.all([
-    prisma.service.findMany({ orderBy: { priceCents: "asc" } }),
-    prisma.dentist.findMany({ orderBy: { name: "asc" } }),
+    getServices(),
+    getDentists(),
   ]);
 
   return (
