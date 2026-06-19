@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { supabase } from "@/lib/supabase";
+import {
+  APPOINTMENT_SELECT,
+  mapAppointment,
+  type AppointmentRow,
+} from "@/lib/db";
 
 // PATCH /api/appointments/:id  -> update status (e.g. cancel)
 export async function PATCH(
@@ -21,20 +26,28 @@ export async function PATCH(
     );
   }
 
-  const existing = await prisma.appointment.findUnique({
-    where: { id: params.id },
-  });
-  if (!existing) {
-    return NextResponse.json({ error: "Appointment not found" }, { status: 404 });
+  const { data, error } = await supabase
+    .from("appointments")
+    .update({ status })
+    .eq("id", params.id)
+    .select(APPOINTMENT_SELECT)
+    .maybeSingle();
+
+  if (error) {
+    console.error("Failed to update appointment", error);
+    return NextResponse.json(
+      { error: "Failed to update appointment" },
+      { status: 500 },
+    );
+  }
+  if (!data) {
+    return NextResponse.json(
+      { error: "Appointment not found" },
+      { status: 404 },
+    );
   }
 
-  const updated = await prisma.appointment.update({
-    where: { id: params.id },
-    data: { status },
-    include: { service: true, dentist: true },
-  });
-
-  return NextResponse.json(updated);
+  return NextResponse.json(mapAppointment(data as unknown as AppointmentRow));
 }
 
 // GET /api/appointments/:id  -> single appointment (used by confirmation page)
@@ -42,12 +55,25 @@ export async function GET(
   _req: NextRequest,
   { params }: { params: { id: string } },
 ) {
-  const appointment = await prisma.appointment.findUnique({
-    where: { id: params.id },
-    include: { service: true, dentist: true },
-  });
-  if (!appointment) {
-    return NextResponse.json({ error: "Appointment not found" }, { status: 404 });
+  const { data, error } = await supabase
+    .from("appointments")
+    .select(APPOINTMENT_SELECT)
+    .eq("id", params.id)
+    .maybeSingle();
+
+  if (error) {
+    console.error("Failed to load appointment", error);
+    return NextResponse.json(
+      { error: "Failed to load appointment" },
+      { status: 500 },
+    );
   }
-  return NextResponse.json(appointment);
+  if (!data) {
+    return NextResponse.json(
+      { error: "Appointment not found" },
+      { status: 404 },
+    );
+  }
+
+  return NextResponse.json(mapAppointment(data as unknown as AppointmentRow));
 }

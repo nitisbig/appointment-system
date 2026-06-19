@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/prisma";
+import { supabase } from "@/lib/supabase";
+import {
+  APPOINTMENT_SELECT,
+  mapAppointment,
+  type AppointmentRow,
+} from "@/lib/db";
 import { BUSINESS_HOURS, BOOKING_WINDOW_DAYS } from "@/lib/businessHours";
 
 // GET /api/appointments?date=YYYY-MM-DD&dentistId=...&q=...&status=...
@@ -11,38 +16,50 @@ export async function GET(req: NextRequest) {
   const q = searchParams.get("q");
   const status = searchParams.get("status");
 
-  const where: Record<string, unknown> = {};
+  let query = supabase
+    .from("appointments")
+    .select(APPOINTMENT_SELECT)
+    .order("start_time", { ascending: true });
 
   if (status === "BOOKED" || status === "CANCELLED") {
-    where.status = status;
+    query = query.eq("status", status);
   }
 
-  if (dentistId) where.dentistId = dentistId;
+  if (dentistId) query = query.eq("dentist_id", dentistId);
 
   if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
     const [year, month, day] = date.split("-").map(Number);
-    where.startTime = {
-      gte: new Date(year, month - 1, day, 0, 0, 0, 0),
-      lt: new Date(year, month - 1, day + 1, 0, 0, 0, 0),
-    };
+    const dayStart = new Date(year, month - 1, day, 0, 0, 0, 0);
+    const dayEnd = new Date(year, month - 1, day + 1, 0, 0, 0, 0);
+    query = query
+      .gte("start_time", dayStart.toISOString())
+      .lt("start_time", dayEnd.toISOString());
   }
 
   if (q && q.trim()) {
-    const term = q.trim();
-    where.OR = [
-      { patientName: { contains: term } },
-      { patientEmail: { contains: term } },
-      { patientPhone: { contains: term } },
-    ];
+    // Strip characters that are significant in PostgREST's `or` filter syntax
+    // so user input can't break out of the pattern.
+    const term = q.trim().replace(/[,()*%\\:]/g, "");
+    if (term) {
+      query = query.or(
+        `patient_name.ilike.%${term}%,patient_email.ilike.%${term}%,patient_phone.ilike.%${term}%`,
+      );
+    }
   }
 
-  const appointments = await prisma.appointment.findMany({
-    where,
-    orderBy: { startTime: "asc" },
-    include: { service: true, dentist: true },
-  });
+  const { data, error } = await query;
 
-  return NextResponse.json(appointments);
+  if (error) {
+    console.error("Failed to load appointments", error);
+    return NextResponse.json(
+      { error: "Failed to load appointments" },
+      { status: 500 },
+    );
+  }
+
+  return NextResponse.json(
+    (data as unknown as AppointmentRow[]).map(mapAppointment),
+  );
 }
 
 // POST /api/appointments  -> create a booking
@@ -83,16 +100,20 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid time slot" }, { status: 400 });
   }
 
-  const [service, dentist] = await Promise.all([
-    prisma.service.findUnique({ where: { id: serviceId } }),
-    prisma.dentist.findUnique({ where: { id: dentistId } }),
+  const [{ data: service }, { data: dentist }] = await Promise.all([
+    supabase
+      .from("services")
+      .select("duration_minutes")
+      .eq("id", serviceId)
+      .maybeSingle<{ duration_minutes: number }>(),
+    supabase.from("dentists").select("id").eq("id", dentistId).maybeSingle(),
   ]);
   if (!service)
     return NextResponse.json({ error: "Service not found" }, { status: 404 });
   if (!dentist)
     return NextResponse.json({ error: "Dentist not found" }, { status: 404 });
 
-  const end = new Date(start.getTime() + service.durationMinutes * 60_000);
+  const end = new Date(start.getTime() + service.duration_minutes * 60_000);
 
   // --- Temporal validation ---
   const now = new Date();
@@ -114,7 +135,7 @@ export async function POST(req: NextRequest) {
   // --- Business-hours validation ---
   const hours = BUSINESS_HOURS[start.getDay()];
   const startMinutes = start.getHours() * 60 + start.getMinutes();
-  const endMinutes = startMinutes + service.durationMinutes;
+  const endMinutes = startMinutes + service.duration_minutes;
   if (!hours || startMinutes < hours.open || endMinutes > hours.close) {
     return NextResponse.json(
       { error: "That time is outside clinic hours." },
@@ -122,50 +143,42 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // --- Atomic conflict check + create ---
-  try {
-    const appointment = await prisma.$transaction(async (tx) => {
-      const conflict = await tx.appointment.findFirst({
-        where: {
-          dentistId,
-          status: "BOOKED",
-          startTime: { lt: end },
-          endTime: { gt: start },
-        },
-        select: { id: true },
-      });
+  // --- Conflict check + create ---
+  // A GiST exclusion constraint on `dental.appointments` makes overlapping
+  // BOOKED slots for the same dentist impossible at the database level, so the
+  // insert itself is the atomic conflict check (no transaction needed). A
+  // collision surfaces as Postgres error 23P01 (exclusion_violation).
+  const { data, error } = await supabase
+    .from("appointments")
+    .insert({
+      patient_name: patientName.trim(),
+      patient_email: patientEmail.trim(),
+      patient_phone: patientPhone.trim(),
+      notes: notes?.trim() || null,
+      start_time: start.toISOString(),
+      end_time: end.toISOString(),
+      service_id: serviceId,
+      dentist_id: dentistId,
+    })
+    .select(APPOINTMENT_SELECT)
+    .single();
 
-      if (conflict) {
-        throw new Error("SLOT_TAKEN");
-      }
-
-      return tx.appointment.create({
-        data: {
-          patientName: patientName.trim(),
-          patientEmail: patientEmail.trim(),
-          patientPhone: patientPhone.trim(),
-          notes: notes?.trim() || null,
-          startTime: start,
-          endTime: end,
-          serviceId,
-          dentistId,
-        },
-        include: { service: true, dentist: true },
-      });
-    });
-
-    return NextResponse.json(appointment, { status: 201 });
-  } catch (e: any) {
-    if (e.message === "SLOT_TAKEN") {
+  if (error) {
+    if (error.code === "23P01") {
       return NextResponse.json(
         { error: "Sorry, that slot was just booked. Please choose another." },
         { status: 409 },
       );
     }
-    console.error("Failed to create appointment", e);
+    console.error("Failed to create appointment", error);
     return NextResponse.json(
       { error: "Something went wrong creating your appointment." },
       { status: 500 },
     );
   }
+
+  return NextResponse.json(
+    mapAppointment(data as unknown as AppointmentRow),
+    { status: 201 },
+  );
 }
